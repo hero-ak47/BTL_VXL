@@ -1,0 +1,153 @@
+// ===== 74HC595 (2 con nối tiếp) =====
+const byte DATA_PIN  = 2;  // DS
+const byte LATCH_PIN = 3;  // ST_CP
+const byte CLOCK_PIN = 4;  // SH_CP
+
+const byte btnPins[4] = {5, 9, 7, 8};
+
+const byte digitCode[10] = {
+  0b0111111, 0b0000110, 0b1011011, 0b1001111, 0b1100110,
+  0b1101101, 0b1111101, 0b0000111, 0b1111111, 0b1101111
+};
+
+const byte segBit[7] = { 5, 4, 3, 1, 2, 6, 7 };
+
+// ===== Trạng thái =====
+int number = 0;
+byte ledState = 0;
+
+// chaseMode: 0 tắt | 1 đuổi thuận | 2 đuổi nghịch
+//            3 nảy ping-pong | 4 chớp xen kẽ chẵn/lẻ
+int chaseMode = 0;
+int chaseIndex = 0;
+int chaseDir = 1;
+unsigned long lastChase = 0;
+const unsigned long chaseDelay = 150;
+
+// autoMode: 0 tắt | 1 tự tăng | 2 tự giảm
+int autoMode = 0;
+unsigned long lastAuto = 0;
+const unsigned long autoDelay = 350;
+
+// ===== Chống dội + phân biệt 1 click / 2 click =====
+bool lastReading[4]  = {HIGH, HIGH, HIGH, HIGH};
+unsigned long lastDebounce[4] = {0, 0, 0, 0};
+bool pendingClick[4] = {false, false, false, false};
+unsigned long firstClickTime[4] = {0, 0, 0, 0};
+const unsigned long DOUBLE_CLICK_MS = 300;
+
+// ===== Helper =====
+byte makeSegByte(int n) {
+  byte out = 0xFF;
+  for (int i = 0; i < 7; i++)
+    if ((digitCode[n] >> i) & 1) out &= ~(1 << segBit[i]);
+  return out;
+}
+
+void updateOutputs() {
+  digitalWrite(LATCH_PIN, LOW);
+  shiftOut(DATA_PIN, CLOCK_PIN, MSBFIRST, ledState);
+  shiftOut(DATA_PIN, CLOCK_PIN, MSBFIRST, makeSegByte(number));
+  digitalWrite(LATCH_PIN, HIGH);
+}
+
+// 0 = không có gì | 1 = 1 click | 2 = 2 click liên tiếp
+int checkClick(int i) {
+  bool reading = digitalRead(btnPins[i]);
+
+  if (reading != lastReading[i] && millis() - lastDebounce[i] > 30) {
+    lastDebounce[i] = millis();
+    lastReading[i]  = reading;
+    if (reading == LOW) {  // sườn nhấn
+      if (pendingClick[i] && millis() - firstClickTime[i] < DOUBLE_CLICK_MS) {
+        pendingClick[i] = false;
+        return 2;         // DOUBLE CLICK
+      } else {
+        pendingClick[i] = true;
+        firstClickTime[i] = millis();
+      }
+    }
+  }
+
+  if (pendingClick[i] && millis() - firstClickTime[i] >= DOUBLE_CLICK_MS) {
+    pendingClick[i] = false;
+    return 1;             // SINGLE CLICK
+  }
+  return 0;
+}
+
+void resetChase() {
+  ledState  = 0;
+  chaseDir  = 1;
+  if (chaseMode == 2) chaseIndex = 7;
+  else                chaseIndex = 0;
+  lastChase = millis();
+  updateOutputs();
+}
+
+void setup() {
+  pinMode(DATA_PIN, OUTPUT);
+  pinMode(LATCH_PIN, OUTPUT);
+  pinMode(CLOCK_PIN, OUTPUT);
+  for (int i = 0; i < 4; i++) pinMode(btnPins[i], INPUT_PULLUP);
+  lastChase = millis();
+  lastAuto  = millis();
+  updateOutputs();
+}
+
+void loop() {
+  int c;
+
+  // BTN1
+  c = checkClick(0);
+  if (c == 1) { number = (number + 1) % 10; updateOutputs(); }
+  if (c == 2) { autoMode = (autoMode == 1) ? 0 : 1; lastAuto = millis(); }
+
+  // BTN2
+  c = checkClick(1);
+  if (c == 1) { number = (number + 9) % 10; updateOutputs(); }
+  if (c == 2) { autoMode = (autoMode == 2) ? 0 : 2; lastAuto = millis(); }
+
+  // BTN3
+  c = checkClick(2);
+  if (c == 1) { chaseMode = (chaseMode == 1) ? 0 : 1; resetChase(); }
+  if (c == 2) { chaseMode = (chaseMode == 3) ? 0 : 3; resetChase(); }
+
+  // BTN4
+  c = checkClick(3);
+  if (c == 1) { chaseMode = (chaseMode == 2) ? 0 : 2; resetChase(); }
+  if (c == 2) { chaseMode = (chaseMode == 4) ? 0 : 4; resetChase(); }
+
+  // Tự tăng/giảm số
+  if (autoMode != 0 && millis() - lastAuto >= autoDelay) {
+    lastAuto = millis();
+    if (autoMode == 1) number = (number + 1) % 10;
+    else               number = (number + 9) % 10;
+    updateOutputs();
+  }
+
+  // Hiệu ứng LED
+  if (chaseMode != 0 && millis() - lastChase >= chaseDelay) {
+    lastChase = millis();
+    switch (chaseMode) {
+      case 1:  // đuổi thuận
+        ledState = 1 << chaseIndex;
+        chaseIndex = (chaseIndex + 1) % 8;
+        break;
+      case 2:  // đuổi nghịch
+        ledState = 1 << chaseIndex;
+        chaseIndex = (chaseIndex + 7) % 8;
+        break;
+      case 3:  // nảy ping-pong 0↔7
+        ledState = 1 << chaseIndex;
+        chaseIndex += chaseDir;
+        if (chaseIndex >= 7)      { chaseIndex = 7; chaseDir = -1; }
+        else if (chaseIndex <= 0) { chaseIndex = 0; chaseDir =  1; }
+        break;
+      case 4:  // chớp xen kẽ: 10101010 ↔ 01010101
+        ledState = (ledState == 0xAA) ? 0x55 : 0xAA;
+        break;
+    }
+    updateOutputs();
+  }
+}
